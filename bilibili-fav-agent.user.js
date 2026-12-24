@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Bilibili 收藏夹 AI Agent 分析助手
 // @namespace    https://github.com/local/bilibili-fav-agent
-// @version      0.2.0
-// @description  读取 B 站收藏夹视频标题、简介与评论区（含楼中楼），接入 OpenAI 格式 Agent 实现按需分批抓评（命中即停）、自定义结构化输出、逐视频分析与 Markdown 表格 / JSON 导出
+// @version      0.2.1
+// @description  读取 B 站收藏夹视频标题、简介与评论区（含楼中楼），接入 OpenAI 格式 Agent 实现按需分批抓评（命中即停）、自定义结构化输出、逐视频分析与结构化 JSON 导出
 // @author       Antigravity
 // @downloadURL  https://raw.githubusercontent.com/ushi-w-chan/bilibili-fav-agent/main/bilibili-fav-agent.user.js
 // @updateURL    https://raw.githubusercontent.com/ushi-w-chan/bilibili-fav-agent/main/bilibili-fav-agent.user.js
@@ -1335,6 +1335,40 @@
         }
     }
 
+    function deleteSingleResult(bvid) {
+        if (state.run.running) {
+            alert('当前有批量任务正在运行，请等待完成或先停止');
+            return;
+        }
+        if (!state.selectedMediaId || !bvid) return;
+        const folderCache = getFolderCache(state.selectedMediaId);
+        const existing = folderCache[bvid];
+        if (!existing) return;
+        if (!confirm(`确定要删除「${existing.title || bvid}」的分析结果吗？`)) return;
+        delete folderCache[bvid];
+        if (Object.keys(folderCache).length === 0) {
+            delete state.cache[state.selectedMediaId];
+            state.globalSummary = '';
+        }
+        saveCache();
+        addLog(`已删除分析结果：${existing.title || bvid}`, 'info');
+        renderResults();
+    }
+
+    function clearCurrentFolderResults() {
+        if (state.run.running) {
+            alert('当前有批量任务正在运行，请等待完成或先停止');
+            return;
+        }
+        if (!state.selectedMediaId) return;
+        if (!confirm('确定要清空当前收藏夹的全部已缓存分析结果吗？')) return;
+        delete state.cache[state.selectedMediaId];
+        state.globalSummary = '';
+        saveCache();
+        addLog('已清空当前收藏夹分析结果', 'info');
+        renderResults();
+    }
+
     async function generateGlobalSummary() {
         const records = Object.values(getFolderCache(state.selectedMediaId)).filter((r) => r.status === 'done');
         if (!records.length) {
@@ -1378,13 +1412,6 @@
         }
     }
 
-    function escapeMdTableCell(val) {
-        return String(val ?? '—')
-            .replace(/\|/g, '\\|')
-            .replace(/\r?\n/g, '<br>')
-            .trim() || '—';
-    }
-
     function collectExportSchemaColumns(records) {
         const colMap = new Map();
         // 优先纳入当前启用的字段顺序
@@ -1393,7 +1420,7 @@
         }
         // 补齐历史记录中存在但当前配置里已移除的字段
         for (const r of records) {
-            if (r.status !== 'done' || !r.structured || typeof r.structured !== 'object') continue;
+            if (!r || typeof r !== 'object' || r.status !== 'done' || !r.structured || typeof r.structured !== 'object') continue;
             if (Array.isArray(r.schemaSnapshot)) {
                 for (const f of r.schemaSnapshot) {
                     if (f?.key && !colMap.has(f.key)) {
@@ -1410,114 +1437,8 @@
         return Array.from(colMap.values());
     }
 
-    function buildMarkdownTable(records) {
-        const doneRecords = records.filter((r) => r.status === 'done');
-        const cols = collectExportSchemaColumns(doneRecords);
-        const hasStructured = doneRecords.some((r) => r.structured && typeof r.structured === 'object');
-
-        if (!hasStructured || !cols.length) {
-            const headers = ['序号', '视频标题', 'BV号', '标签', '分析结果'];
-            const sep = headers.map(() => '---');
-            const rows = records.map((r, idx) => {
-                if (r.status === 'error') {
-                    return [idx + 1, `[${escapeMdTableCell(r.title)}](${r.url})`, `\`${r.bvid}\``, '—', `失败：${escapeMdTableCell(r.error)}`];
-                }
-                return [
-                    idx + 1,
-                    `[${escapeMdTableCell(r.title)}](${r.url})`,
-                    `\`${r.bvid}\``,
-                    escapeMdTableCell((r.tags || []).join('、') || '—'),
-                    escapeMdTableCell(r.result || '—'),
-                ];
-            });
-            return [
-                `| ${headers.join(' | ')} |`,
-                `| ${sep.join(' | ')} |`,
-                ...rows.map((row) => `| ${row.join(' | ')} |`),
-            ].join('\n');
-        }
-
-        const headers = ['序号', '视频标题', 'BV号', ...cols.map((c) => escapeMdTableCell(c.label)), '标签'];
-        const sep = headers.map(() => '---');
-        const rows = records.map((r, idx) => {
-            if (r.status === 'error') {
-                return [
-                    idx + 1,
-                    `[${escapeMdTableCell(r.title)}](${r.url})`,
-                    `\`${r.bvid}\``,
-                    ...cols.map((_, ci) => (ci === 0 ? `失败：${escapeMdTableCell(r.error)}` : '—')),
-                    '—',
-                ];
-            }
-            const fieldCells = cols.map((c) => {
-                if (r.structured && Object.prototype.hasOwnProperty.call(r.structured, c.key)) {
-                    return escapeMdTableCell(formatStructuredValueForDisplay(r.structured[c.key], c.type));
-                }
-                return '—';
-            });
-            return [
-                idx + 1,
-                `[${escapeMdTableCell(r.title)}](${r.url})`,
-                `\`${r.bvid}\``,
-                ...fieldCells,
-                escapeMdTableCell((r.tags || []).join('、') || '—'),
-            ];
-        });
-
-        return [
-            `| ${headers.join(' | ')} |`,
-            `| ${sep.join(' | ')} |`,
-            ...rows.map((row) => `| ${row.join(' | ')} |`),
-        ].join('\n');
-    }
-
-    function buildMarkdownExport() {
-        const folder = state.folders.find((f) => String(f.id) === String(state.selectedMediaId));
-        const records = Object.values(getFolderCache(state.selectedMediaId));
-        const lines = [
-            `# B站收藏夹 AI 分析报告：${folder?.title || state.selectedMediaId}`,
-            '',
-            `- 导出时间：${new Date().toLocaleString('zh-CN')}`,
-            `- 分析目标：${state.config.userPrompt}`,
-            `- 视频数量：${records.length}`,
-            '',
-        ];
-
-        if (state.globalSummary) {
-            lines.push('## 全局汇总', '', state.globalSummary, '', '---', '');
-        }
-
-        lines.push('## 结构化汇总表格', '', buildMarkdownTable(records), '', '---', '');
-
-        lines.push('## 逐视频分析详情', '');
-        records.forEach((r, idx) => {
-            lines.push(`### ${idx + 1}. [${r.title}](${r.url})`);
-            if (r.status === 'error') {
-                lines.push(`- **状态**：失败（${r.error}）`, '');
-                return;
-            }
-            lines.push(`- **BV号**：\`${r.bvid}\``);
-            lines.push(`- **抓评情况**：${r.rounds} 批 / ${r.commentCount} 条主评 / ${r.subReplyCount || 0} 条楼中楼（${r.stopReason || ''}）`);
-            if (r.tags?.length) lines.push(`- **标签**：${r.tags.map((t) => `\`${t}\``).join(' ')}`);
-            if (r.reason) lines.push(`- **判定理由**：${r.reason}`);
-            if (r.structured && typeof r.structured === 'object') {
-                const fields = Array.isArray(r.schemaSnapshot) && r.schemaSnapshot.length
-                    ? r.schemaSnapshot
-                    : Object.keys(r.structured).map((key) => ({ key, label: key, type: Array.isArray(r.structured[key]) ? 'string_array' : 'string' }));
-                lines.push('');
-                for (const f of fields) {
-                    const val = r.structured[f.key];
-                    lines.push(`- **${f.label}**：${formatStructuredValueForDisplay(val, f.type)}`);
-                }
-                lines.push('');
-            } else {
-                lines.push('', r.result || '（无结果）', '');
-            }
-        });
-        return lines.join('\n');
-    }
-
     function buildStructuredJsonExport(records) {
+        const validRecords = (records || []).filter((r) => r && typeof r === 'object');
         const folder = state.folders.find((f) => String(f.id) === String(state.selectedMediaId));
         return {
             mediaId: state.selectedMediaId,
@@ -1525,9 +1446,9 @@
             exportedAt: new Date().toISOString(),
             userPrompt: state.config.userPrompt,
             structuredOutputEnabled: Boolean(state.config.structuredOutputEnabled),
-            schema: collectExportSchemaColumns(records),
+            schema: collectExportSchemaColumns(validRecords),
             globalSummary: state.globalSummary || '',
-            items: records.map((r) => ({
+            items: validRecords.map((r) => ({
                 aid: r.aid,
                 bvid: r.bvid,
                 title: r.title,
@@ -1549,15 +1470,28 @@
     }
 
     function downloadFile(filename, content, mime = 'text/plain;charset=utf-8') {
-        const blob = new Blob([content], { type: mime });
-        const url = URL.createObjectURL(blob);
+        const safeName = String(filename || 'export.json').replace(/[\\/:*?"<>|]+/g, '_');
+        let url = '';
+        let shouldRevoke = false;
+        try {
+            const blob = new Blob([content], { type: mime });
+            url = URL.createObjectURL(blob);
+            shouldRevoke = true;
+        } catch {
+            url = `data:${mime},${encodeURIComponent(content)}`;
+        }
         const a = document.createElement('a');
         a.href = url;
-        a.download = filename;
+        a.download = safeName;
+        a.rel = 'noopener';
+        a.style.display = 'none';
+        a.addEventListener('click', (e) => e.stopPropagation());
         document.body.appendChild(a);
         a.click();
-        a.remove();
-        URL.revokeObjectURL(url);
+        setTimeout(() => {
+            a.remove();
+            if (shouldRevoke) URL.revokeObjectURL(url);
+        }, 60 * 1000);
     }
 
     // =========================================================================
@@ -2049,7 +1983,7 @@
                                 </div>
                             </div>
                           `
-                        : '<div class="bfa-hint">关闭时将仅输出单段文本结果；开启后可按字段提取并导出 Markdown 表格与结构化 JSON。</div>'
+                        : '<div class="bfa-hint">关闭时将仅输出单段文本结果；开启后可按字段提取并导出结构化 JSON。</div>'
                 }
             </div>
 
@@ -2222,15 +2156,7 @@
             state.run.paused = false;
             addLog('正在停止任务...', 'warn');
         });
-        document.getElementById('bfa-btn-clear-cache')?.addEventListener('click', () => {
-            if (!state.selectedMediaId) return;
-            if (!confirm('确定要清空当前收藏夹的已缓存分析结果吗？')) return;
-            delete state.cache[state.selectedMediaId];
-            state.globalSummary = '';
-            saveCache();
-            addLog('已清空当前收藏夹缓存', 'info');
-            renderResults();
-        });
+        document.getElementById('bfa-btn-clear-cache')?.addEventListener('click', clearCurrentFolderResults);
 
         renderRunStatus();
         renderLogs();
@@ -2266,9 +2192,13 @@
             return;
         }
 
+        const disabledAttr = state.run.running ? 'disabled' : '';
         const summaryHtml = state.globalSummary
             ? `<div class="bfa-card" style="border-color:#fb7299;background:#fff8fa;">
-                    <div style="font-weight:700;margin-bottom:6px;color:#d6336c;">全局汇总报告</div>
+                    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+                        <div style="font-weight:700;color:#d6336c;">全局汇总报告</div>
+                        <button class="bfa-btn bfa-btn-sm" id="bfa-btn-del-summary" style="color:#cf1322;">删除</button>
+                    </div>
                     <div class="bfa-result-box">${escapeHtml(state.globalSummary)}</div>
                </div>`
             : '';
@@ -2282,7 +2212,10 @@
                             <div class="bfa-meta">
                                 <span class="bfa-badge bfa-badge-err">失败</span>
                                 <span>${escapeHtml(r.error || '未知错误')}</span>
-                                <button class="bfa-btn bfa-btn-sm bfa-rerun-btn" data-bvid="${escapeHtml(r.bvid)}">重试</button>
+                                <span style="margin-left:auto;display:inline-flex;gap:6px;">
+                                    <button class="bfa-btn bfa-btn-sm bfa-rerun-btn" data-bvid="${escapeHtml(r.bvid)}" ${disabledAttr}>重试</button>
+                                    <button class="bfa-btn bfa-btn-sm bfa-del-result-btn" data-bvid="${escapeHtml(r.bvid)}" style="color:#cf1322;" ${disabledAttr}>删除</button>
+                                </span>
                             </div>
                         </div>
                     `;
@@ -2330,7 +2263,10 @@
                         <div class="bfa-meta">
                             <span class="bfa-badge bfa-badge-ok">${escapeHtml(r.stopReason || '完成')}</span>
                             <span>${r.rounds} 批 / ${r.commentCount} 主评 / ${r.subReplyCount || 0} 楼中楼</span>
-                            <button class="bfa-btn bfa-btn-sm bfa-rerun-btn" data-bvid="${escapeHtml(r.bvid)}" style="margin-left:auto;">重跑</button>
+                            <span style="margin-left:auto;display:inline-flex;gap:6px;">
+                                <button class="bfa-btn bfa-btn-sm bfa-rerun-btn" data-bvid="${escapeHtml(r.bvid)}" ${disabledAttr}>重跑</button>
+                                <button class="bfa-btn bfa-btn-sm bfa-del-result-btn" data-bvid="${escapeHtml(r.bvid)}" style="color:#cf1322;" ${disabledAttr}>删除</button>
+                            </span>
                         </div>
                         ${tagsHtml ? `<div class="bfa-meta">${tagsHtml}</div>` : ''}
                         ${r.reason ? `<div class="bfa-hint">判定理由：${escapeHtml(r.reason)}</div>` : ''}
@@ -2347,27 +2283,41 @@
         pane.innerHTML = `
             <div class="bfa-section bfa-row" style="flex-wrap:wrap;">
                 <button class="bfa-btn bfa-btn-primary" id="bfa-btn-summary">生成全局汇总报告</button>
-                <button class="bfa-btn" id="bfa-btn-export-md">导出 Markdown</button>
-                <button class="bfa-btn" id="bfa-btn-export-md-table">导出 MD 表格</button>
                 <button class="bfa-btn" id="bfa-btn-export-json">导出结构化 JSON</button>
+                <button class="bfa-btn bfa-btn-danger" id="bfa-btn-clear-results" style="flex:0 0 auto;" ${disabledAttr}>清空全部结果</button>
             </div>
             ${summaryHtml}
             ${cardsHtml}
         `;
 
         document.getElementById('bfa-btn-summary')?.addEventListener('click', generateGlobalSummary);
-        document.getElementById('bfa-btn-export-md')?.addEventListener('click', () => {
-            downloadFile(`bilibili-fav-analysis-${state.selectedMediaId}.md`, buildMarkdownExport(), 'text/markdown;charset=utf-8');
+        document.getElementById('bfa-btn-del-summary')?.addEventListener('click', () => {
+            state.globalSummary = '';
+            renderResults();
         });
-        document.getElementById('bfa-btn-export-md-table')?.addEventListener('click', () => {
-            downloadFile(`bilibili-fav-table-${state.selectedMediaId}.md`, buildMarkdownTable(records), 'text/markdown;charset=utf-8');
-        });
+        document.getElementById('bfa-btn-clear-results')?.addEventListener('click', clearCurrentFolderResults);
         document.getElementById('bfa-btn-export-json')?.addEventListener('click', () => {
-            const payload = buildStructuredJsonExport(records);
-            downloadFile(`bilibili-fav-analysis-${state.selectedMediaId}.json`, JSON.stringify(payload, null, 2), 'application/json;charset=utf-8');
+            try {
+                const latestRecords = Object.values(getFolderCache(state.selectedMediaId));
+                if (!latestRecords.length) {
+                    alert('当前收藏夹暂无可导出的分析结果');
+                    return;
+                }
+                const payload = buildStructuredJsonExport(latestRecords);
+                const jsonText = JSON.stringify(payload, null, 2);
+                const filename = `bilibili-fav-analysis-${state.selectedMediaId || 'export'}.json`;
+                downloadFile(filename, jsonText, 'application/json;charset=utf-8');
+                addLog(`已导出结构化 JSON：${filename}（${latestRecords.length} 条记录）`, 'success');
+            } catch (err) {
+                addLog(`导出结构化 JSON 失败: ${err.message}`, 'error');
+                alert(`导出结构化 JSON 失败：${err.message}`);
+            }
         });
         pane.querySelectorAll('.bfa-rerun-btn').forEach((btn) => {
             btn.addEventListener('click', () => reanalyzeSingleVideo(btn.dataset.bvid));
+        });
+        pane.querySelectorAll('.bfa-del-result-btn').forEach((btn) => {
+            btn.addEventListener('click', () => deleteSingleResult(btn.dataset.bvid));
         });
     }
 
