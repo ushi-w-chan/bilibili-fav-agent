@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Bilibili 收藏夹 AI Agent 分析助手
 // @namespace    https://github.com/local/bilibili-fav-agent
-// @version      0.2.1
-// @description  读取 B 站收藏夹视频标题、简介与评论区（含楼中楼），接入 OpenAI 格式 Agent 实现按需分批抓评（命中即停）、自定义结构化输出、逐视频分析与结构化 JSON 导出
+// @version      0.3.0
+// @description  读取 B 站收藏夹视频标题、简介与评论区（含楼中楼），接入 OpenAI 格式 Agent 实现按需分批抓评（命中即停）、Agent 判定分析成功、结果页单个/一键取消收藏与成功结果纯文本导出
 // @author       Antigravity
 // @downloadURL  https://raw.githubusercontent.com/ushi-w-chan/bilibili-fav-agent/main/bilibili-fav-agent.user.js
 // @updateURL    https://raw.githubusercontent.com/ushi-w-chan/bilibili-fav-agent/main/bilibili-fav-agent.user.js
@@ -27,47 +27,6 @@
         CACHE: 'bfa_results_cache_v1',
     };
 
-    const FIELD_TYPE_LABELS = {
-        string: '文本 (string)',
-        string_array: '列表 (string[])',
-        number: '数字 (number)',
-        boolean: '布尔 (boolean)',
-    };
-
-    const SCHEMA_PRESETS = {
-        general: {
-            label: '通用内容与评论提炼',
-            fields: [
-                { key: 'summary', label: '核心摘要', type: 'string', description: '一句话概括视频核心主题与内容', required: true },
-                { key: 'highlights', label: '评论区干货', type: 'string_array', description: '评论区最有价值的补充信息、干货或共识要点', required: true },
-                { key: 'controversies', label: '争议/避坑', type: 'string_array', description: '评论区指出的错误、争议或避坑提醒（无则空数组）', required: false },
-                { key: 'score', label: '推荐指数', type: 'number', description: '综合视频与评论反馈给出 1-5 的推荐评分', required: false },
-            ],
-        },
-        resource: {
-            label: '资源 / 链接 / 课代表提取',
-            fields: [
-                { key: 'summary', label: '课代表总结', type: 'string', description: '提炼视频或评论区课代表的核心总结', required: true },
-                { key: 'resources', label: '资源/工具线索', type: 'string_array', description: '提取到的工具名、书单、片名、链接或资源关键词', required: true },
-                { key: 'steps', label: '关键步骤', type: 'string_array', description: '教程步骤或实操要点（无则空数组）', required: false },
-                { key: 'pitfalls', label: '避坑提醒', type: 'string_array', description: '评论区提到的注意事项或失效提醒（无则空数组）', required: false },
-            ],
-        },
-        media: {
-            label: '影视 / 番剧 / 书单 / 游戏盘点',
-            fields: [
-                { key: 'work_names', label: '提及作品', type: 'string_array', description: '视频或评论区提到的具体片名、番名、书名或游戏名', required: true },
-                { key: 'category', label: '分类/题材', type: 'string', description: '作品所属类型或题材', required: true },
-                { key: 'verdict', label: '口碑评价', type: 'string', description: '评论区对作品的整体评价与看点', required: true },
-                { key: 'worth_watching', label: '值得一看', type: 'boolean', description: '综合评论区反馈判断是否值得观看或体验', required: false },
-            ],
-        },
-        custom: {
-            label: '自定义字段',
-            fields: [],
-        },
-    };
-
     const PROMPT_PRESETS = {
         general: {
             label: '通用内容与评论提炼',
@@ -87,16 +46,6 @@
         },
     };
 
-    function cloneFields(fields) {
-        return (fields || []).map((f) => ({
-            key: String(f.key || '').trim(),
-            label: String(f.label || '').trim(),
-            type: FIELD_TYPE_LABELS[f.type] ? f.type : 'string',
-            description: String(f.description || '').trim(),
-            required: Boolean(f.required),
-        }));
-    }
-
     const DEFAULT_CONFIG = {
         baseUrl: 'https://api.openai.com/v1',
         apiKey: '',
@@ -111,10 +60,6 @@
         skipCached: true,
         presetKey: 'general',
         userPrompt: PROMPT_PRESETS.general.prompt,
-        structuredOutputEnabled: true,
-        schemaPresetKey: 'general',
-        outputFields: cloneFields(SCHEMA_PRESETS.general.fields),
-        responseFormatMode: 'auto', // 'auto' | 'json_schema' | 'json_object' | 'none'
         summaryPrompt: '请基于以下收藏夹中各个视频的分析结果，生成一份结构清晰的 Markdown 全局汇总报告：包括整体主题分布、高价值精选推荐、共性干货/结论汇总。',
     };
 
@@ -135,7 +80,6 @@
         folders: [],
         selectedMediaId: '',
         wbiCache: { mixinKey: '', fetchedAt: 0 },
-        llmFormatSupport: {}, // { [baseUrl|model]: 'json_schema' | 'json_object' | 'none' }
         run: {
             running: false,
             paused: false,
@@ -156,17 +100,14 @@
     function loadConfig() {
         try {
             const raw = GM_getValue(STORAGE_KEYS.CONFIG, '');
-            if (!raw) return { ...DEFAULT_CONFIG, outputFields: cloneFields(DEFAULT_CONFIG.outputFields) };
+            if (!raw) return { ...DEFAULT_CONFIG };
             const parsed = JSON.parse(raw);
             return {
                 ...DEFAULT_CONFIG,
                 ...parsed,
-                outputFields: Array.isArray(parsed.outputFields)
-                    ? cloneFields(parsed.outputFields)
-                    : cloneFields(DEFAULT_CONFIG.outputFields),
             };
         } catch {
-            return { ...DEFAULT_CONFIG, outputFields: cloneFields(DEFAULT_CONFIG.outputFields) };
+            return { ...DEFAULT_CONFIG };
         }
     }
 
@@ -542,6 +483,7 @@
                 }
                 videos.push({
                     aid: item.id,
+                    mediaType: item.type || 2,
                     bvid: item.bvid || `av${item.id}`,
                     title: (item.title || '').trim(),
                     intro: (item.intro || '').trim(),
@@ -556,6 +498,64 @@
             }
         }
         return videos;
+    }
+
+    function getBiliCsrf() {
+        const match = document.cookie.match(/(?:^|;\s*)bili_jct=([^;]+)/);
+        return match ? decodeURIComponent(match[1]) : '';
+    }
+
+    async function unfavoriteVideosFromFolder(mediaId, videos) {
+        if (!mediaId) throw new Error('未选择目标收藏夹');
+        const list = (videos || []).filter((v) => v && v.aid);
+        if (!list.length) return 0;
+
+        const csrf = getBiliCsrf();
+        if (!csrf) {
+            throw new Error('未能从 Cookie 读取 bili_jct (CSRF)，请确认已登录 B 站');
+        }
+
+        const chunkSize = 20;
+        let removedCount = 0;
+        for (let i = 0; i < list.length; i += chunkSize) {
+            const chunk = list.slice(i, i + chunkSize);
+            const resources = chunk.map((v) => `${v.aid}:${v.mediaType || 2}`).join(',');
+            const body = new URLSearchParams({
+                resources,
+                media_id: String(mediaId),
+                platform: 'web',
+                csrf,
+            }).toString();
+
+            await withRetry(
+                async () => {
+                    const r = await gmRequest({
+                        method: 'POST',
+                        url: 'https://api.bilibili.com/x/v3/fav/resource/batch-del',
+                        headers: {
+                            'Content-Type': 'application/x-www-form-urlencoded',
+                            Referer: 'https://space.bilibili.com/',
+                            Origin: 'https://space.bilibili.com',
+                        },
+                        data: body,
+                        timeout: 30000,
+                    });
+                    if (r.status !== 200 || !r.json) {
+                        throw new Error(`取消收藏请求失败 (HTTP ${r.status})`);
+                    }
+                    if (r.json.code !== 0) {
+                        throw new Error(`取消收藏失败 (${r.json.code}: ${r.json.message || '未知错误'})`);
+                    }
+                    return r.json;
+                },
+                { retries: 1, baseDelay: 1200, label: '取消收藏' }
+            );
+            removedCount += chunk.length;
+            if (i + chunkSize < list.length) {
+                await jitterSleep(Math.min(1000, state.config.requestDelayMs));
+            }
+        }
+        return removedCount;
     }
 
     async function fetchVideoFullDesc(aid) {
@@ -709,184 +709,8 @@
     }
 
     // =========================================================================
-    // 6. OpenAI-Compatible Agent Layer (Structured Output & Sufficient-Check)
+    // 6. OpenAI-Compatible Agent Layer (Sufficient-Check & Success Judgment)
     // =========================================================================
-    function sanitizeFieldKey(rawKey, fallbackIndex = 1) {
-        const cleaned = String(rawKey || '')
-            .trim()
-            .replace(/[^\w\u4e00-\u9fa5]+/g, '_')
-            .replace(/^_+|_+$/g, '');
-        return cleaned || `field_${fallbackIndex}`;
-    }
-
-    function getActiveSchemaFields() {
-        if (!state.config.structuredOutputEnabled) return [];
-        const seen = new Set();
-        const result = [];
-        (state.config.outputFields || []).forEach((f, idx) => {
-            const key = sanitizeFieldKey(f.key, idx + 1);
-            if (!key || seen.has(key)) return;
-            seen.add(key);
-            result.push({
-                key,
-                label: (f.label || '').trim() || key,
-                type: FIELD_TYPE_LABELS[f.type] ? f.type : 'string',
-                description: (f.description || '').trim(),
-                required: Boolean(f.required),
-            });
-        });
-        return result;
-    }
-
-    function buildAgentJsonSchema(schemaFields) {
-        const baseProps = {
-            sufficient: {
-                type: 'boolean',
-                description: '当前信息是否已满足用户分析目标；true 表示命中即停不再抓评，false 表示继续抓取下一批评论',
-            },
-            reason: {
-                type: 'string',
-                description: '判定 sufficient 为 true 或 false 的简短理由',
-            },
-            tags: {
-                type: 'array',
-                items: { type: 'string' },
-                description: '2-6 个简短关键词标签',
-            },
-        };
-
-        if (schemaFields.length > 0) {
-            const dataProps = {};
-            const dataRequired = [];
-            for (const f of schemaFields) {
-                const desc = f.description || f.label;
-                if (f.type === 'string_array') {
-                    dataProps[f.key] = { type: 'array', items: { type: 'string' }, description: desc };
-                } else if (f.type === 'number') {
-                    dataProps[f.key] = { type: f.required ? 'number' : ['number', 'null'], description: desc };
-                } else if (f.type === 'boolean') {
-                    dataProps[f.key] = { type: f.required ? 'boolean' : ['boolean', 'null'], description: desc };
-                } else {
-                    dataProps[f.key] = { type: f.required ? 'string' : ['string', 'null'], description: desc };
-                }
-                dataRequired.push(f.key);
-            }
-            return {
-                name: 'bilibili_video_analysis',
-                strict: true,
-                schema: {
-                    type: 'object',
-                    properties: {
-                        ...baseProps,
-                        data: {
-                            type: 'object',
-                            description: '按用户定义字段提取的结构化分析结果',
-                            properties: dataProps,
-                            required: dataRequired,
-                            additionalProperties: false,
-                        },
-                    },
-                    required: ['sufficient', 'reason', 'tags', 'data'],
-                    additionalProperties: false,
-                },
-            };
-        }
-
-        return {
-            name: 'bilibili_video_analysis',
-            strict: true,
-            schema: {
-                type: 'object',
-                properties: {
-                    ...baseProps,
-                    result: {
-                        type: 'string',
-                        description: '基于目前信息的分析结果',
-                    },
-                },
-                required: ['sufficient', 'reason', 'tags', 'result'],
-                additionalProperties: false,
-            },
-        };
-    }
-
-    function buildPromptSchemaExample(schemaFields) {
-        if (!schemaFields.length) {
-            return '{"sufficient": true, "reason": "判定理由", "tags": ["关键词1", "关键词2"], "result": "基于目前信息的分析结果"}';
-        }
-        const dataExample = {};
-        for (const f of schemaFields) {
-            if (f.type === 'string_array') dataExample[f.key] = ['条目1', '条目2'];
-            else if (f.type === 'number') dataExample[f.key] = 4.5;
-            else if (f.type === 'boolean') dataExample[f.key] = true;
-            else dataExample[f.key] = f.label;
-        }
-        return JSON.stringify(
-            {
-                sufficient: true,
-                reason: '判定理由',
-                tags: ['关键词1', '关键词2'],
-                data: dataExample,
-            },
-            null,
-            2
-        );
-    }
-
-    function normalizeStructuredValue(val, type) {
-        if (type === 'string_array') {
-            if (Array.isArray(val)) return val.map((v) => String(v ?? '').trim()).filter(Boolean);
-            if (typeof val === 'string' && val.trim()) {
-                return val
-                    .split(/[\n;；、]+/)
-                    .map((s) => s.trim())
-                    .filter(Boolean);
-            }
-            return [];
-        }
-        if (type === 'number') {
-            if (val === null || val === undefined || val === '') return null;
-            const n = Number(val);
-            return Number.isFinite(n) ? n : null;
-        }
-        if (type === 'boolean') {
-            if (val === null || val === undefined || val === '') return null;
-            if (typeof val === 'boolean') return val;
-            if (typeof val === 'string') {
-                const lower = val.trim().toLowerCase();
-                if (['true', 'yes', '1', '是'].includes(lower)) return true;
-                if (['false', 'no', '0', '否'].includes(lower)) return false;
-            }
-            return Boolean(val);
-        }
-        if (val === null || val === undefined) return '';
-        if (typeof val === 'string') return val.trim();
-        if (Array.isArray(val)) return val.map(String).join('；');
-        return JSON.stringify(val);
-    }
-
-    function formatStructuredValueForDisplay(val, type) {
-        if (val === null || val === undefined || val === '') return '—';
-        if (type === 'string_array' || Array.isArray(val)) {
-            const arr = Array.isArray(val) ? val : [val];
-            return arr.length ? arr.join('；') : '—';
-        }
-        if (type === 'boolean' || typeof val === 'boolean') {
-            return val ? '是' : '否';
-        }
-        return String(val);
-    }
-
-    function formatStructuredToText(structured, schemaFields) {
-        if (!structured || typeof structured !== 'object') return '';
-        const fields = schemaFields?.length
-            ? schemaFields
-            : Object.keys(structured).map((key) => ({ key, label: key, type: Array.isArray(structured[key]) ? 'string_array' : 'string' }));
-        return fields
-            .map((f) => `- ${f.label}：${formatStructuredValueForDisplay(structured[f.key], f.type)}`)
-            .join('\n');
-    }
-
     function buildOpenAiEndpoint(baseUrl) {
         const trimmed = (baseUrl || '').trim().replace(/\/+$/, '');
         if (!trimmed) throw new Error('请先在设置中填写 OpenAI Base URL');
@@ -894,104 +718,59 @@
         return `${trimmed}/chat/completions`;
     }
 
-    function getFormatFallbackChain(requestedMode, cacheKey) {
-        const mode = requestedMode || 'auto';
-        if (mode === 'none') return ['none'];
-        if (mode === 'json_object') return ['json_object', 'none'];
-        // auto 或 json_schema：优先用该端点已知最高支持级别
-        const known = state.llmFormatSupport[cacheKey];
-        if (known === 'none') return ['none'];
-        if (known === 'json_object') return ['json_object', 'none'];
-        return ['json_schema', 'json_object', 'none'];
-    }
-
-    function isResponseFormatUnsupported(status, errMsg) {
-        if (status !== 400 && status !== 422) return false;
-        const msg = String(errMsg || '').toLowerCase();
-        if (/api[_ ]?key|unauthorized|quota|balance|rate limit|context length|too many tokens|model.*not.*found/.test(msg)) {
-            return false;
-        }
-        return /response_format|json_schema|json_object|structured|schema|additionalproperties|unsupported|invalid.*parameter|not support/.test(msg);
-    }
-
-    async function callOpenAiChat(messages, { temperature = state.config.temperature, jsonSchema = null, useStructuredFormat = false } = {}) {
+    async function callOpenAiChat(messages, { temperature = state.config.temperature } = {}) {
         const { baseUrl, apiKey, model } = state.config;
         if (!apiKey.trim()) throw new Error('请先在设置中填写 API Key');
         if (!model.trim()) throw new Error('请先在设置中填写 Model 名称');
 
         const url = buildOpenAiEndpoint(baseUrl);
-        const cacheKey = `${url}|${model.trim()}`;
-        const chain = useStructuredFormat ? getFormatFallbackChain(state.config.responseFormatMode, cacheKey) : ['none'];
+        const payload = {
+            model: model.trim(),
+            temperature: Number(temperature),
+            messages,
+        };
 
-        let lastErr = null;
-        for (let i = 0; i < chain.length; i++) {
-            const fmtMode = chain[i];
-            const payload = {
-                model: model.trim(),
-                temperature: Number(temperature),
-                messages,
-            };
-            if (fmtMode === 'json_schema' && jsonSchema) {
-                payload.response_format = { type: 'json_schema', json_schema: jsonSchema };
-            } else if (fmtMode === 'json_object') {
-                payload.response_format = { type: 'json_object' };
-            }
-
-            try {
-                const res = await withRetry(
-                    async () => {
-                        const r = await gmRequest({
-                            method: 'POST',
-                            url,
-                            headers: {
-                                'Content-Type': 'application/json',
-                                Authorization: `Bearer ${apiKey.trim()}`,
-                            },
-                            data: JSON.stringify(payload),
-                            timeout: 60000,
-                        });
-                        if (r.status < 200 || r.status >= 300) {
-                            const errMsg = r.json?.error?.message || r.text?.slice(0, 260) || `HTTP ${r.status}`;
-                            const err = new Error(`LLM 接口错误 (${r.status}): ${errMsg}`);
-                            err.httpStatus = r.status;
-                            err.rawErrMsg = errMsg;
-                            if (fmtMode !== 'none' && isResponseFormatUnsupported(r.status, errMsg)) {
-                                err.isFormatUnsupported = true;
-                            }
-                            throw err;
-                        }
-                        const content = r.json?.choices?.[0]?.message?.content;
-                        if (typeof content !== 'string') {
-                            throw new Error('LLM 返回格式异常，缺少 choices[0].message.content');
-                        }
-                        return content;
+        return withRetry(
+            async () => {
+                const r = await gmRequest({
+                    method: 'POST',
+                    url,
+                    headers: {
+                        'Content-Type': 'application/json',
+                        Authorization: `Bearer ${apiKey.trim()}`,
                     },
-                    {
-                        retries: 1,
-                        baseDelay: 1500,
-                        label: '调用 Agent',
-                        shouldRetry: (err) => !err.isFormatUnsupported,
-                    }
-                );
-                if (useStructuredFormat && !state.llmFormatSupport[cacheKey]) {
-                    state.llmFormatSupport[cacheKey] = fmtMode;
+                    data: JSON.stringify(payload),
+                    timeout: 60000,
+                });
+                if (r.status < 200 || r.status >= 300) {
+                    const errMsg = r.json?.error?.message || r.text?.slice(0, 260) || `HTTP ${r.status}`;
+                    throw new Error(`LLM 接口错误 (${r.status}): ${errMsg}`);
                 }
-                return res;
-            } catch (err) {
-                lastErr = err;
-                if (err.isFormatUnsupported && i < chain.length - 1) {
-                    const nextMode = chain[i + 1];
-                    state.llmFormatSupport[cacheKey] = nextMode;
-                    addLog(`当前接口不支持 response_format=${fmtMode}，已自动降级为 ${nextMode}`, 'warn');
-                    continue;
+                const content = r.json?.choices?.[0]?.message?.content;
+                if (typeof content !== 'string') {
+                    throw new Error('LLM 返回格式异常，缺少 choices[0].message.content');
                 }
-                throw err;
+                return content;
+            },
+            {
+                retries: 1,
+                baseDelay: 1500,
+                label: '调用 Agent',
             }
-        }
-        throw lastErr;
+        );
     }
 
-    function parseAgentJsonDecision(rawText, schemaFields = []) {
+    function parseBool(val, fallback = false) {
+        if (typeof val === 'boolean') return val;
+        if (typeof val === 'string') {
+            const lower = val.trim().toLowerCase();
+            if (['true', 'yes', '1', '是'].includes(lower)) return true;
+            if (['false', 'no', '0', '否'].includes(lower)) return false;
+        }
+        return fallback;
+    }
+
+    function parseAgentJsonDecision(rawText) {
         const cleaned = (rawText || '').trim();
         const candidates = [];
 
@@ -1014,36 +793,19 @@
                 const obj = JSON.parse(cand);
                 if (obj && typeof obj === 'object') {
                     const tags = Array.isArray(obj.tags) ? obj.tags.map(String).filter(Boolean).slice(0, 8) : [];
-                    if (schemaFields.length > 0) {
-                        const rawData =
-                            obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)
-                                ? obj.data
-                                : obj.result && typeof obj.result === 'object' && !Array.isArray(obj.result)
-                                  ? obj.result
-                                  : obj;
-                        const structured = {};
-                        for (const f of schemaFields) {
-                            structured[f.key] = normalizeStructuredValue(rawData[f.key], f.type);
-                        }
-                        const resultText =
-                            typeof obj.result === 'string' && obj.result.trim()
-                                ? obj.result.trim()
-                                : formatStructuredToText(structured, schemaFields);
-                        return {
-                            sufficient: Boolean(obj.sufficient),
-                            reason: String(obj.reason || ''),
-                            result: resultText,
-                            structured,
-                            tags,
-                            parseOk: true,
-                        };
-                    }
-
+                    const sufficient = parseBool(obj.sufficient, false);
+                    const success = parseBool(obj.success, false);
+                    const resultText =
+                        typeof obj.result === 'string'
+                            ? obj.result.trim()
+                            : obj.result == null
+                              ? ''
+                              : String(obj.result);
                     return {
-                        sufficient: Boolean(obj.sufficient),
+                        sufficient,
+                        success,
                         reason: String(obj.reason || ''),
-                        result: typeof obj.result === 'string' ? obj.result : JSON.stringify(obj.result ?? '', null, 2),
-                        structured: null,
+                        result: resultText,
                         tags,
                         parseOk: true,
                     };
@@ -1053,12 +815,12 @@
             }
         }
 
-        // 兜底：模型未遵守 JSON 时，视为已给出文本结果并停止抓取
+        // 兜底：模型未遵守 JSON 时停止抓取，但不误判为分析成功
         return {
             sufficient: true,
-            reason: '模型返回了非 JSON 文本，已自动作为最终结果保存',
+            success: false,
+            reason: '模型返回了非 JSON 文本，无法确认是否分析成功，已保存原始回复',
             result: cleaned,
-            structured: null,
             tags: [],
             parseOk: false,
         };
@@ -1070,8 +832,6 @@
     async function analyzeSingleVideo(video, onStepUpdate) {
         const maxPages = Math.max(1, Number(state.config.maxCommentPages) || 3);
         const userGoal = (state.config.userPrompt || PROMPT_PRESETS.general.prompt).trim();
-        const schemaFields = getActiveSchemaFields();
-        const jsonSchema = buildAgentJsonSchema(schemaFields);
 
         // 可选补全完整简介
         let desc = video.intro;
@@ -1082,25 +842,15 @@
             await jitterSleep(Math.min(600, state.config.requestDelayMs));
         }
 
-        const fieldInstructions = schemaFields.length
-            ? [
-                  '请在返回 JSON 的 `data` 对象中严格按以下字段提取结构化结果：',
-                  ...schemaFields.map(
-                      (f) =>
-                          `- \`${f.key}\` (${f.label}, 类型: ${f.type}, ${f.required ? '必填' : '选填，未提及可填 null/空数组/空字符串'}): ${f.description || f.label}`
-                  ),
-              ].join('\n')
-            : '请在返回 JSON 的 `result` 字符串字段中给出清晰的分析结果。';
-
         const systemPrompt = [
             '你是一个 B 站视频与评论区智能分析 Agent。',
             '我会按批次提供同一个视频的标题、简介以及评论区正文（含楼中楼，已去除发布者与时间）。',
-            '每收到一批评论，请你完成两件事：',
-            '1. 判断当前已看到的信息是否已经满足用户的分析目标（即评论里是否已经出现了需要的内容）。',
-            '2. 如果已经满足，将 sufficient 设为 true，系统会立即停止继续抓取该视频的后续评论；如果还没找到需要的内容且希望看下一批评论，将 sufficient 设为 false。',
-            fieldInstructions,
-            '你必须严格输出一个合法的 JSON 对象（不要输出额外解释或 Markdown 说明），示例格式如下：',
-            buildPromptSchemaExample(schemaFields),
+            '每收到一批评论，请你完成三件事：',
+            '1. 判断当前已看到的信息是否已经足够做出最终判断（sufficient）：如果已经找到目标信息，或者已确定该视频不包含目标信息无需继续看后续评论，将 sufficient 设为 true（系统将立即停止抓取后续评论）；如果尚未找到且希望继续看下一批评论，将 sufficient 设为 false。',
+            '2. 明确判断本次分析是否成功达成用户目标（success）：只有当你确实从标题/简介/评论中提取到了符合用户目标的有效分析结果时，才将 success 设为 true；如果未找到目标信息、信息不足或评论区无有效内容，必须将 success 设为 false。',
+            '3. 在 result 字段中给出简洁、直接可用的最终分析结果文本（不要夹杂多余客套话）。',
+            '你必须严格输出一个合法的 JSON 对象（不要输出额外解释或 Markdown 说明），格式如下：',
+            '{"sufficient": true, "success": true, "reason": "判定理由", "tags": ["关键词1", "关键词2"], "result": "分析结果正文"}',
         ].join('\n');
 
         const messages = [{ role: 'system', content: systemPrompt }];
@@ -1108,7 +858,7 @@
         let cursorOffset = '';
         let round = 0;
         let stopReason = '';
-        let lastDecision = { sufficient: true, reason: '', result: '', structured: null, tags: [] };
+        let lastDecision = { sufficient: false, success: false, reason: '', result: '', tags: [] };
 
         while (round < maxPages) {
             await waitIfPausedOrAborted();
@@ -1146,37 +896,43 @@
             } else {
                 messages.push({
                     role: 'user',
-                    content: `【第 ${round} 批新增评论（共 ${batch.comments.length} 条主评）】${hasMoreText}\n${formattedBatch}\n\n请结合此前内容更新你的判断与结构化分析结果，仍以严格 JSON 返回。`,
+                    content: `【第 ${round} 批新增评论（共 ${batch.comments.length} 条主评）】${hasMoreText}\n${formattedBatch}\n\n请结合此前内容更新你的判断（sufficient 与 success）与分析结果（result），仍以严格 JSON 返回。`,
                 });
             }
 
             onStepUpdate?.(`第 ${round}/${maxPages} 批（累计 ${allComments.length} 条主评）：Agent 分析中...`);
-            const rawReply = await callOpenAiChat(messages, {
-                jsonSchema,
-                useStructuredFormat: true,
-            });
+            const rawReply = await callOpenAiChat(messages);
             messages.push({ role: 'assistant', content: rawReply });
-            lastDecision = parseAgentJsonDecision(rawReply, schemaFields);
+            lastDecision = parseAgentJsonDecision(rawReply);
 
             if (lastDecision.sufficient) {
                 stopReason = batch.closed
                     ? '评论区已关闭'
                     : round < maxPages && !batch.isEnd
-                      ? `Agent 判定命中，第 ${round} 批提前停抓`
+                      ? `第 ${round} 批提前停抓`
                       : `第 ${round} 批分析完成`;
-                addLog(`「${video.title.slice(0, 22)}」${stopReason}`, 'success');
+                addLog(
+                    `「${video.title.slice(0, 22)}」${stopReason} · ${lastDecision.success ? '分析成功' : '未成功'}`,
+                    lastDecision.success ? 'success' : 'warn'
+                );
                 break;
             }
 
             if (batch.isEnd) {
                 stopReason = `已抓完全部评论（共 ${round} 批）`;
-                addLog(`「${video.title.slice(0, 22)}」${stopReason}`, 'info');
+                addLog(
+                    `「${video.title.slice(0, 22)}」${stopReason} · ${lastDecision.success ? '分析成功' : '未成功'}`,
+                    lastDecision.success ? 'success' : 'info'
+                );
                 break;
             }
 
             if (round >= maxPages) {
                 stopReason = `达到最大批数上限（${maxPages} 批）`;
-                addLog(`「${video.title.slice(0, 22)}」${stopReason}`, 'warn');
+                addLog(
+                    `「${video.title.slice(0, 22)}」${stopReason} · ${lastDecision.success ? '分析成功' : '未成功'}`,
+                    lastDecision.success ? 'success' : 'warn'
+                );
                 break;
             }
 
@@ -1188,6 +944,7 @@
 
         return {
             aid: video.aid,
+            mediaType: video.mediaType || 2,
             bvid: video.bvid,
             title: video.title,
             intro: desc,
@@ -1196,11 +953,10 @@
             commentCount: allComments.length,
             subReplyCount: totalSubReplies,
             sufficient: lastDecision.sufficient,
+            analysisSuccess: Boolean(lastDecision.success),
             stopReason,
             reason: lastDecision.reason,
             result: lastDecision.result,
-            structured: lastDecision.structured,
-            schemaSnapshot: schemaFields.length ? cloneFields(schemaFields) : null,
             tags: lastDecision.tags,
             comments: allComments,
             analyzedAt: new Date().toISOString(),
@@ -1268,6 +1024,7 @@
                     addLog(`视频「${video.title.slice(0, 22)}」处理失败: ${err.message}`, 'error');
                     folderCache[video.bvid] = {
                         aid: video.aid,
+                        mediaType: video.mediaType || 2,
                         bvid: video.bvid,
                         title: video.title,
                         intro: video.intro,
@@ -1302,6 +1059,12 @@
         }
     }
 
+    function isRecordAnalysisSuccess(r) {
+        if (!r || r.status !== 'done') return false;
+        if (typeof r.analysisSuccess === 'boolean') return r.analysisSuccess;
+        return Boolean(r.sufficient);
+    }
+
     async function reanalyzeSingleVideo(bvid) {
         if (state.run.running) {
             alert('当前有批量任务正在运行，请等待完成或先停止');
@@ -1322,6 +1085,10 @@
                 state.run.statusText = `${existing.title.slice(0, 24)} - ${stepMsg}`;
                 renderRunStatus();
             });
+            if (existing.unfavorited) {
+                record.unfavorited = true;
+                record.unfavoritedAt = existing.unfavoritedAt;
+            }
             folderCache[bvid] = record;
             saveCache();
             addLog(`重新分析完成：${existing.title}`, 'success');
@@ -1332,6 +1099,76 @@
             state.run.running = false;
             state.run.statusText = '就绪';
             renderAll();
+        }
+    }
+
+    async function unfavoriteSingleVideo(bvid) {
+        if (state.run.running) {
+            alert('当前有批量任务正在运行，请等待完成或先停止');
+            return;
+        }
+        if (!state.selectedMediaId || !bvid) return;
+        const folderCache = getFolderCache(state.selectedMediaId);
+        const existing = folderCache[bvid];
+        if (!existing || !existing.aid) {
+            alert('该记录缺少视频 aid，无法取消收藏');
+            return;
+        }
+        if (existing.unfavorited) return;
+        if (!confirm(`确定要从当前收藏夹取消收藏「${existing.title || bvid}」吗？\n（本地分析结果仍会保留以便查看和导出）`)) return;
+
+        try {
+            await unfavoriteVideosFromFolder(state.selectedMediaId, [existing]);
+            existing.unfavorited = true;
+            existing.unfavoritedAt = new Date().toISOString();
+            saveCache();
+            addLog(`已取消收藏：${existing.title || bvid}`, 'success');
+            renderResults();
+        } catch (err) {
+            addLog(`取消收藏失败（${existing.title || bvid}）：${err.message}`, 'error');
+            alert(`取消收藏失败：${err.message}`);
+        }
+    }
+
+    async function unfavoriteAllSuccessVideos() {
+        if (state.run.running) {
+            alert('当前有批量任务正在运行，请等待完成或先停止');
+            return;
+        }
+        if (!state.selectedMediaId) return;
+        const folderCache = getFolderCache(state.selectedMediaId);
+        const targets = Object.values(folderCache).filter((r) => isRecordAnalysisSuccess(r) && !r.unfavorited && r.aid);
+        if (!targets.length) {
+            alert('当前没有需要取消收藏的分析成功视频');
+            return;
+        }
+        if (
+            !confirm(
+                `确定要从当前收藏夹一键取消收藏全部 ${targets.length} 个「分析成功」的视频吗？\n（此操作会直接从你的 B 站收藏夹移除这些视频，本地分析结果仍会保留以便导出）`
+            )
+        ) {
+            return;
+        }
+
+        const btn = document.getElementById('bfa-btn-unfav-success');
+        if (btn) {
+            btn.disabled = true;
+            btn.textContent = '正在取消收藏...';
+        }
+        try {
+            const count = await unfavoriteVideosFromFolder(state.selectedMediaId, targets);
+            const nowIso = new Date().toISOString();
+            for (const r of targets) {
+                r.unfavorited = true;
+                r.unfavoritedAt = nowIso;
+            }
+            saveCache();
+            addLog(`已一键取消收藏 ${count} 个分析成功的视频`, 'success');
+            renderResults();
+        } catch (err) {
+            addLog(`一键取消收藏失败：${err.message}`, 'error');
+            alert(`一键取消收藏失败：${err.message}`);
+            renderResults();
         }
     }
 
@@ -1383,11 +1220,8 @@
         try {
             const itemsText = records
                 .map((r, idx) => {
-                    const bodyText =
-                        r.structured && typeof r.structured === 'object'
-                            ? formatStructuredToText(r.structured, r.schemaSnapshot)
-                            : r.result || '（无结果）';
-                    return `### ${idx + 1}. ${r.title} (${r.bvid})\n- 链接：${r.url}\n- 标签：${(r.tags || []).join('、') || '无'}\n${bodyText}`;
+                    const bodyText = r.result || '（无结果）';
+                    return `### ${idx + 1}. ${r.title} (${r.bvid})\n- 链接：${r.url}\n- 状态：${isRecordAnalysisSuccess(r) ? '分析成功' : '未成功'}\n- 标签：${(r.tags || []).join('、') || '无'}\n${bodyText}`;
                 })
                 .join('\n\n');
 
@@ -1412,65 +1246,24 @@
         }
     }
 
-    function collectExportSchemaColumns(records) {
-        const colMap = new Map();
-        // 优先纳入当前启用的字段顺序
-        for (const f of getActiveSchemaFields()) {
-            colMap.set(f.key, { key: f.key, label: f.label, type: f.type });
+    function exportSuccessResultsTxt() {
+        const records = Object.values(getFolderCache(state.selectedMediaId));
+        const successResults = records
+            .filter((r) => isRecordAnalysisSuccess(r))
+            .map((r) => String(r.result || '').trim())
+            .filter(Boolean);
+        if (!successResults.length) {
+            alert('当前收藏夹暂无可导出的分析成功结果');
+            return;
         }
-        // 补齐历史记录中存在但当前配置里已移除的字段
-        for (const r of records) {
-            if (!r || typeof r !== 'object' || r.status !== 'done' || !r.structured || typeof r.structured !== 'object') continue;
-            if (Array.isArray(r.schemaSnapshot)) {
-                for (const f of r.schemaSnapshot) {
-                    if (f?.key && !colMap.has(f.key)) {
-                        colMap.set(f.key, { key: f.key, label: f.label || f.key, type: f.type || 'string' });
-                    }
-                }
-            }
-            for (const key of Object.keys(r.structured)) {
-                if (!colMap.has(key)) {
-                    colMap.set(key, { key, label: key, type: Array.isArray(r.structured[key]) ? 'string_array' : 'string' });
-                }
-            }
-        }
-        return Array.from(colMap.values());
-    }
-
-    function buildStructuredJsonExport(records) {
-        const validRecords = (records || []).filter((r) => r && typeof r === 'object');
-        const folder = state.folders.find((f) => String(f.id) === String(state.selectedMediaId));
-        return {
-            mediaId: state.selectedMediaId,
-            folderTitle: folder?.title || '',
-            exportedAt: new Date().toISOString(),
-            userPrompt: state.config.userPrompt,
-            structuredOutputEnabled: Boolean(state.config.structuredOutputEnabled),
-            schema: collectExportSchemaColumns(validRecords),
-            globalSummary: state.globalSummary || '',
-            items: validRecords.map((r) => ({
-                aid: r.aid,
-                bvid: r.bvid,
-                title: r.title,
-                url: r.url,
-                status: r.status,
-                error: r.error || undefined,
-                rounds: r.rounds,
-                commentCount: r.commentCount,
-                subReplyCount: r.subReplyCount,
-                sufficient: r.sufficient,
-                stopReason: r.stopReason,
-                reason: r.reason,
-                tags: r.tags || [],
-                data: r.structured || null,
-                resultText: r.result || '',
-                analyzedAt: r.analyzedAt,
-            })),
-        };
+        const text = successResults.join('\n');
+        const filename = `bilibili-fav-success-${state.selectedMediaId || 'export'}.txt`;
+        downloadFile(filename, text, 'text/plain;charset=utf-8');
+        addLog(`已导出 ${successResults.length} 条分析成功结果：${filename}`, 'success');
     }
 
     function downloadFile(filename, content, mime = 'text/plain;charset=utf-8') {
-        const safeName = String(filename || 'export.json').replace(/[\\/:*?"<>|]+/g, '_');
+        const safeName = String(filename || 'export.txt').replace(/[\\/:*?"<>|]+/g, '_');
         let url = '';
         let shouldRevoke = false;
         try {
@@ -1672,6 +1465,18 @@
                 margin-bottom: 10px;
                 background: #fafbfc;
             }
+            .bfa-card-success {
+                border-left: 3px solid #52c41a;
+                background: #fcfff9;
+            }
+            .bfa-results-stats {
+                font-size: 12px;
+                color: #61666d;
+                margin-bottom: 10px;
+                display: flex;
+                gap: 12px;
+                flex-wrap: wrap;
+            }
             .bfa-card-title {
                 font-weight: 600;
                 color: #18191c;
@@ -1685,6 +1490,7 @@
                 color: #61666d;
                 display: flex;
                 flex-wrap: wrap;
+                align-items: center;
                 gap: 6px;
                 margin-bottom: 6px;
             }
@@ -1696,8 +1502,10 @@
                 background: #e6f4ff;
                 color: #0958d9;
             }
-            .bfa-badge-ok { background: #f6ffed; color: #389e0d; }
+            .bfa-badge-ok { background: #f6ffed; color: #389e0d; border: 1px solid #b7eb8f; font-weight: 600; }
+            .bfa-badge-warn { background: #fffbe6; color: #d48806; border: 1px solid #ffe58f; }
             .bfa-badge-err { background: #fff2f0; color: #cf1322; }
+            .bfa-badge-unfav { background: #f1f2f3; color: #8c929c; }
             .bfa-result-box {
                 white-space: pre-wrap;
                 background: #fff;
@@ -1725,88 +1533,6 @@
                 max-height: 180px;
                 overflow-y: auto;
                 margin-top: 4px;
-            }
-            .bfa-schema-box {
-                border: 1px solid #e3e5e7;
-                border-radius: 8px;
-                padding: 10px;
-                background: #fafbfc;
-                margin-top: 6px;
-            }
-            .bfa-schema-list {
-                display: flex;
-                flex-direction: column;
-                gap: 8px;
-                margin-top: 8px;
-            }
-            .bfa-schema-item {
-                background: #fff;
-                border: 1px solid #e3e5e7;
-                border-radius: 6px;
-                padding: 8px;
-            }
-            .bfa-schema-item-top {
-                display: flex;
-                gap: 6px;
-                align-items: center;
-                margin-bottom: 6px;
-            }
-            .bfa-schema-item-top input, .bfa-schema-item-top select {
-                padding: 5px 7px;
-                font-size: 12px;
-            }
-            .bfa-schema-item-bottom {
-                display: flex;
-                gap: 6px;
-                align-items: center;
-            }
-            .bfa-schema-item-bottom input[type="text"] {
-                padding: 5px 7px;
-                font-size: 12px;
-                flex: 1;
-            }
-            .bfa-kv-list {
-                background: #fff;
-                border: 1px solid #edf0f2;
-                border-radius: 6px;
-                padding: 8px 10px;
-                margin-top: 6px;
-                display: flex;
-                flex-direction: column;
-                gap: 6px;
-                font-size: 12.5px;
-            }
-            .bfa-kv-row {
-                display: flex;
-                gap: 8px;
-                align-items: flex-start;
-                border-bottom: 1px dashed #f0f1f2;
-                padding-bottom: 5px;
-            }
-            .bfa-kv-row:last-child {
-                border-bottom: none;
-                padding-bottom: 0;
-            }
-            .bfa-kv-key {
-                flex: 0 0 88px;
-                font-weight: 600;
-                color: #4e535b;
-                word-break: break-all;
-            }
-            .bfa-kv-val {
-                flex: 1;
-                color: #18191c;
-                white-space: pre-wrap;
-                word-break: break-word;
-            }
-            .bfa-chip {
-                display: inline-block;
-                background: #f1f2f3;
-                color: #2f3238;
-                border-radius: 4px;
-                padding: 1px 6px;
-                margin: 0 4px 4px 0;
-                font-size: 11.5px;
             }
         `);
     }
@@ -1902,35 +1628,7 @@
             .map(([k, v]) => `<option value="${k}" ${state.config.presetKey === k ? 'selected' : ''}>${escapeHtml(v.label)}</option>`)
             .join('');
 
-        const schemaPresetOptions = Object.entries(SCHEMA_PRESETS)
-            .map(([k, v]) => `<option value="${k}" ${state.config.schemaPresetKey === k ? 'selected' : ''}>${escapeHtml(v.label)}</option>`)
-            .join('');
-
         const disabledAttr = state.run.running ? 'disabled' : '';
-        const schemaFieldsHtml = (state.config.outputFields || [])
-            .map((f, idx) => {
-                const typeOptions = Object.entries(FIELD_TYPE_LABELS)
-                    .map(([tk, tl]) => `<option value="${tk}" ${f.type === tk ? 'selected' : ''}>${escapeHtml(tl)}</option>`)
-                    .join('');
-                return `
-                    <div class="bfa-schema-item" data-idx="${idx}">
-                        <div class="bfa-schema-item-top">
-                            <input type="text" class="bfa-input bfa-sf-key" data-idx="${idx}" value="${escapeHtml(f.key)}" placeholder="字段名(如 summary)" style="flex:1;" ${disabledAttr} />
-                            <input type="text" class="bfa-input bfa-sf-label" data-idx="${idx}" value="${escapeHtml(f.label)}" placeholder="显示名/列名" style="flex:1;" ${disabledAttr} />
-                            <select class="bfa-select bfa-sf-type" data-idx="${idx}" style="flex:0 0 116px;" ${disabledAttr}>${typeOptions}</select>
-                            <button class="bfa-btn bfa-btn-sm bfa-sf-del" data-idx="${idx}" title="删除字段" style="flex:0 0 auto;color:#cf1322;" ${disabledAttr}>&times;</button>
-                        </div>
-                        <div class="bfa-schema-item-bottom">
-                            <input type="text" class="bfa-input bfa-sf-desc" data-idx="${idx}" value="${escapeHtml(f.description)}" placeholder="字段提取说明（告诉 Agent 该填什么）" ${disabledAttr} />
-                            <label style="display:flex;align-items:center;gap:4px;font-size:11.5px;color:#61666d;white-space:nowrap;cursor:pointer;">
-                                <input type="checkbox" class="bfa-sf-req" data-idx="${idx}" ${f.required ? 'checked' : ''} ${disabledAttr} />
-                                <span>必填</span>
-                            </label>
-                        </div>
-                    </div>
-                `;
-            })
-            .join('');
 
         pane.innerHTML = `
             <div class="bfa-section">
@@ -1959,32 +1657,10 @@
             </div>
 
             <div class="bfa-section">
-                <label class="bfa-label">Agent 分析目标（决定何时停止抓评）</label>
+                <label class="bfa-label">Agent 分析目标（决定何时停止抓评及是否分析成功）</label>
                 <select class="bfa-select" id="bfa-preset-select" style="margin-bottom:6px;" ${disabledAttr}>${presetOptions}</select>
                 <textarea class="bfa-textarea" id="bfa-user-prompt" placeholder="描述你希望 Agent 从标题、简介和评论区中分析/提取什么内容..." ${disabledAttr}>${escapeHtml(state.config.userPrompt)}</textarea>
-                <div class="bfa-hint">每抓完 1 批评论（约 20 条主评+楼中楼），Agent 会判断信息是否充足；命中即停，不再继续抓评。</div>
-            </div>
-
-            <div class="bfa-section">
-                <label class="bfa-checkbox-row" style="margin-bottom:2px;">
-                    <input type="checkbox" id="bfa-structured-enabled" ${state.config.structuredOutputEnabled ? 'checked' : ''} ${disabledAttr} />
-                    <span class="bfa-label" style="margin:0;">启用结构化输出（自定义字段 / Schema）</span>
-                </label>
-                ${
-                    state.config.structuredOutputEnabled
-                        ? `
-                            <div class="bfa-schema-box">
-                                <div class="bfa-row">
-                                    <select class="bfa-select" id="bfa-schema-preset" ${disabledAttr}>${schemaPresetOptions}</select>
-                                    <button class="bfa-btn bfa-btn-sm" id="bfa-btn-add-field" style="flex:0 0 auto;" ${disabledAttr}>+ 添加字段</button>
-                                </div>
-                                <div class="bfa-schema-list" id="bfa-schema-list">
-                                    ${schemaFieldsHtml || '<div class="bfa-hint">暂无字段，请点击「+ 添加字段」或选择预设模板。</div>'}
-                                </div>
-                            </div>
-                          `
-                        : '<div class="bfa-hint">关闭时将仅输出单段文本结果；开启后可按字段提取并导出结构化 JSON。</div>'
-                }
+                <div class="bfa-hint">每抓完 1 批评论（约 20 条主评+楼中楼），Agent 会判断信息是否充足以及是否分析成功；命中即停，不再继续抓评。</div>
             </div>
 
             <div class="bfa-section bfa-row">
@@ -2044,104 +1720,11 @@
                 const ta = document.getElementById('bfa-user-prompt');
                 if (ta) ta.value = state.config.userPrompt;
             }
-            if (SCHEMA_PRESETS[key]?.fields?.length) {
-                state.config.schemaPresetKey = key;
-                state.config.outputFields = cloneFields(SCHEMA_PRESETS[key].fields);
-                saveConfig();
-                renderRunPane();
-                return;
-            }
             saveConfig();
         });
         document.getElementById('bfa-user-prompt')?.addEventListener('input', (e) => {
             state.config.userPrompt = e.target.value;
             saveConfig();
-        });
-        document.getElementById('bfa-structured-enabled')?.addEventListener('change', (e) => {
-            state.config.structuredOutputEnabled = e.target.checked;
-            saveConfig();
-            renderRunPane();
-        });
-        document.getElementById('bfa-schema-preset')?.addEventListener('change', (e) => {
-            const key = e.target.value;
-            state.config.schemaPresetKey = key;
-            if (SCHEMA_PRESETS[key]?.fields?.length) {
-                state.config.outputFields = cloneFields(SCHEMA_PRESETS[key].fields);
-            }
-            saveConfig();
-            renderRunPane();
-        });
-        document.getElementById('bfa-btn-add-field')?.addEventListener('click', () => {
-            const nextNum = (state.config.outputFields?.length || 0) + 1;
-            state.config.schemaPresetKey = 'custom';
-            state.config.outputFields.push({
-                key: `field_${nextNum}`,
-                label: `字段${nextNum}`,
-                type: 'string',
-                description: '',
-                required: false,
-            });
-            saveConfig();
-            renderRunPane();
-        });
-        pane.querySelectorAll('.bfa-sf-key').forEach((el) => {
-            el.addEventListener('input', (e) => {
-                const idx = Number(e.target.dataset.idx);
-                if (state.config.outputFields[idx]) {
-                    state.config.outputFields[idx].key = e.target.value;
-                    state.config.schemaPresetKey = 'custom';
-                    saveConfig();
-                }
-            });
-        });
-        pane.querySelectorAll('.bfa-sf-label').forEach((el) => {
-            el.addEventListener('input', (e) => {
-                const idx = Number(e.target.dataset.idx);
-                if (state.config.outputFields[idx]) {
-                    state.config.outputFields[idx].label = e.target.value;
-                    state.config.schemaPresetKey = 'custom';
-                    saveConfig();
-                }
-            });
-        });
-        pane.querySelectorAll('.bfa-sf-type').forEach((el) => {
-            el.addEventListener('change', (e) => {
-                const idx = Number(e.target.dataset.idx);
-                if (state.config.outputFields[idx]) {
-                    state.config.outputFields[idx].type = e.target.value;
-                    state.config.schemaPresetKey = 'custom';
-                    saveConfig();
-                }
-            });
-        });
-        pane.querySelectorAll('.bfa-sf-desc').forEach((el) => {
-            el.addEventListener('input', (e) => {
-                const idx = Number(e.target.dataset.idx);
-                if (state.config.outputFields[idx]) {
-                    state.config.outputFields[idx].description = e.target.value;
-                    state.config.schemaPresetKey = 'custom';
-                    saveConfig();
-                }
-            });
-        });
-        pane.querySelectorAll('.bfa-sf-req').forEach((el) => {
-            el.addEventListener('change', (e) => {
-                const idx = Number(e.target.dataset.idx);
-                if (state.config.outputFields[idx]) {
-                    state.config.outputFields[idx].required = e.target.checked;
-                    state.config.schemaPresetKey = 'custom';
-                    saveConfig();
-                }
-            });
-        });
-        pane.querySelectorAll('.bfa-sf-del').forEach((el) => {
-            el.addEventListener('click', (e) => {
-                const idx = Number(e.currentTarget.dataset.idx);
-                state.config.outputFields.splice(idx, 1);
-                state.config.schemaPresetKey = 'custom';
-                saveConfig();
-                renderRunPane();
-            });
         });
         document.getElementById('bfa-btn-start')?.addEventListener('click', startBatchRun);
         document.getElementById('bfa-btn-pause')?.addEventListener('click', () => {
@@ -2193,6 +1776,10 @@
         }
 
         const disabledAttr = state.run.running ? 'disabled' : '';
+        const successCount = records.filter((r) => isRecordAnalysisSuccess(r)).length;
+        const unfavSuccessPendingCount = records.filter((r) => isRecordAnalysisSuccess(r) && !r.unfavorited && r.aid).length;
+        const unfavCount = records.filter((r) => r.unfavorited).length;
+
         const summaryHtml = state.globalSummary
             ? `<div class="bfa-card" style="border-color:#fb7299;background:#fff8fa;">
                     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
@@ -2205,14 +1792,22 @@
 
         const cardsHtml = records
             .map((r) => {
+                const unfavBtnHtml =
+                    r.aid && !r.unfavorited
+                        ? `<button class="bfa-btn bfa-btn-sm bfa-unfav-btn" data-bvid="${escapeHtml(r.bvid)}" ${disabledAttr}>取消收藏</button>`
+                        : '';
+                const unfavBadgeHtml = r.unfavorited ? '<span class="bfa-badge bfa-badge-unfav">已取消收藏</span>' : '';
+
                 if (r.status === 'error') {
                     return `
                         <div class="bfa-card">
                             <a class="bfa-card-title" href="${escapeHtml(r.url)}" target="_blank">${escapeHtml(r.title)}</a>
                             <div class="bfa-meta">
-                                <span class="bfa-badge bfa-badge-err">失败</span>
+                                <span class="bfa-badge bfa-badge-err">执行异常</span>
+                                ${unfavBadgeHtml}
                                 <span>${escapeHtml(r.error || '未知错误')}</span>
                                 <span style="margin-left:auto;display:inline-flex;gap:6px;">
+                                    ${unfavBtnHtml}
                                     <button class="bfa-btn bfa-btn-sm bfa-rerun-btn" data-bvid="${escapeHtml(r.bvid)}" ${disabledAttr}>重试</button>
                                     <button class="bfa-btn bfa-btn-sm bfa-del-result-btn" data-bvid="${escapeHtml(r.bvid)}" style="color:#cf1322;" ${disabledAttr}>删除</button>
                                 </span>
@@ -2220,57 +1815,30 @@
                         </div>
                     `;
                 }
+                const isSuccess = isRecordAnalysisSuccess(r);
+                const statusBadgeHtml = isSuccess
+                    ? '<span class="bfa-badge bfa-badge-ok">✓ 分析成功</span>'
+                    : '<span class="bfa-badge bfa-badge-warn">未成功</span>';
                 const tagsHtml = (r.tags || []).map((t) => `<span class="bfa-badge">${escapeHtml(t)}</span>`).join('');
                 const commentsPreview = formatCommentsForPrompt(r.comments || [], 1);
-                let resultBodyHtml = `<div class="bfa-result-box">${escapeHtml(r.result || '')}</div>`;
-                if (r.structured && typeof r.structured === 'object') {
-                    const fields =
-                        Array.isArray(r.schemaSnapshot) && r.schemaSnapshot.length
-                            ? r.schemaSnapshot
-                            : Object.keys(r.structured).map((key) => ({
-                                  key,
-                                  label: key,
-                                  type: Array.isArray(r.structured[key]) ? 'string_array' : 'string',
-                              }));
-                    const kvRows = fields
-                        .map((f) => {
-                            const val = r.structured[f.key];
-                            let valHtml = '';
-                            if (f.type === 'string_array' || Array.isArray(val)) {
-                                const arr = Array.isArray(val) ? val : val ? [val] : [];
-                                valHtml = arr.length
-                                    ? arr.map((item) => `<span class="bfa-chip">${escapeHtml(item)}</span>`).join('')
-                                    : '<span style="color:#8c929c;">—</span>';
-                            } else if (f.type === 'boolean' || typeof val === 'boolean') {
-                                valHtml =
-                                    val === null || val === undefined
-                                        ? '<span style="color:#8c929c;">—</span>'
-                                        : `<span class="bfa-badge ${val ? 'bfa-badge-ok' : 'bfa-badge-err'}">${val ? '是' : '否'}</span>`;
-                            } else {
-                                valHtml =
-                                    val === null || val === undefined || val === ''
-                                        ? '<span style="color:#8c929c;">—</span>'
-                                        : escapeHtml(String(val));
-                            }
-                            return `<div class="bfa-kv-row"><div class="bfa-kv-key">${escapeHtml(f.label)}</div><div class="bfa-kv-val">${valHtml}</div></div>`;
-                        })
-                        .join('');
-                    resultBodyHtml = `<div class="bfa-kv-list">${kvRows}</div>`;
-                }
+
                 return `
-                    <div class="bfa-card">
+                    <div class="bfa-card ${isSuccess ? 'bfa-card-success' : ''}">
                         <a class="bfa-card-title" href="${escapeHtml(r.url)}" target="_blank">${escapeHtml(r.title)}</a>
                         <div class="bfa-meta">
-                            <span class="bfa-badge bfa-badge-ok">${escapeHtml(r.stopReason || '完成')}</span>
+                            ${statusBadgeHtml}
+                            ${unfavBadgeHtml}
+                            <span class="bfa-badge">${escapeHtml(r.stopReason || '完成')}</span>
                             <span>${r.rounds} 批 / ${r.commentCount} 主评 / ${r.subReplyCount || 0} 楼中楼</span>
                             <span style="margin-left:auto;display:inline-flex;gap:6px;">
+                                ${unfavBtnHtml}
                                 <button class="bfa-btn bfa-btn-sm bfa-rerun-btn" data-bvid="${escapeHtml(r.bvid)}" ${disabledAttr}>重跑</button>
                                 <button class="bfa-btn bfa-btn-sm bfa-del-result-btn" data-bvid="${escapeHtml(r.bvid)}" style="color:#cf1322;" ${disabledAttr}>删除</button>
                             </span>
                         </div>
                         ${tagsHtml ? `<div class="bfa-meta">${tagsHtml}</div>` : ''}
                         ${r.reason ? `<div class="bfa-hint">判定理由：${escapeHtml(r.reason)}</div>` : ''}
-                        ${resultBodyHtml}
+                        <div class="bfa-result-box">${escapeHtml(r.result || '')}</div>
                         <details class="bfa-details">
                             <summary>查看已抓取的纯文本评论（${r.commentCount} 条主评）</summary>
                             <pre>${escapeHtml(commentsPreview)}</pre>
@@ -2281,37 +1849,33 @@
             .join('');
 
         pane.innerHTML = `
+            <div class="bfa-results-stats">
+                <span>共 ${records.length} 条</span>
+                <span style="color:#389e0d;font-weight:600;">分析成功 ${successCount} 条</span>
+                ${unfavCount ? `<span>已取消收藏 ${unfavCount} 条</span>` : ''}
+            </div>
             <div class="bfa-section bfa-row" style="flex-wrap:wrap;">
-                <button class="bfa-btn bfa-btn-primary" id="bfa-btn-summary">生成全局汇总报告</button>
-                <button class="bfa-btn" id="bfa-btn-export-json">导出结构化 JSON</button>
+                <button class="bfa-btn bfa-btn-primary" id="bfa-btn-export-success" ${successCount ? '' : 'disabled'}>导出成功结果 (.txt)</button>
+                <button class="bfa-btn" id="bfa-btn-unfav-success" ${state.run.running || !unfavSuccessPendingCount ? 'disabled' : ''}>一键取消收藏成功视频${unfavSuccessPendingCount ? ` (${unfavSuccessPendingCount})` : ''}</button>
+            </div>
+            <div class="bfa-section bfa-row" style="flex-wrap:wrap;">
+                <button class="bfa-btn" id="bfa-btn-summary">生成全局汇总报告</button>
                 <button class="bfa-btn bfa-btn-danger" id="bfa-btn-clear-results" style="flex:0 0 auto;" ${disabledAttr}>清空全部结果</button>
             </div>
             ${summaryHtml}
             ${cardsHtml}
         `;
 
+        document.getElementById('bfa-btn-export-success')?.addEventListener('click', exportSuccessResultsTxt);
+        document.getElementById('bfa-btn-unfav-success')?.addEventListener('click', unfavoriteAllSuccessVideos);
         document.getElementById('bfa-btn-summary')?.addEventListener('click', generateGlobalSummary);
         document.getElementById('bfa-btn-del-summary')?.addEventListener('click', () => {
             state.globalSummary = '';
             renderResults();
         });
         document.getElementById('bfa-btn-clear-results')?.addEventListener('click', clearCurrentFolderResults);
-        document.getElementById('bfa-btn-export-json')?.addEventListener('click', () => {
-            try {
-                const latestRecords = Object.values(getFolderCache(state.selectedMediaId));
-                if (!latestRecords.length) {
-                    alert('当前收藏夹暂无可导出的分析结果');
-                    return;
-                }
-                const payload = buildStructuredJsonExport(latestRecords);
-                const jsonText = JSON.stringify(payload, null, 2);
-                const filename = `bilibili-fav-analysis-${state.selectedMediaId || 'export'}.json`;
-                downloadFile(filename, jsonText, 'application/json;charset=utf-8');
-                addLog(`已导出结构化 JSON：${filename}（${latestRecords.length} 条记录）`, 'success');
-            } catch (err) {
-                addLog(`导出结构化 JSON 失败: ${err.message}`, 'error');
-                alert(`导出结构化 JSON 失败：${err.message}`);
-            }
+        pane.querySelectorAll('.bfa-unfav-btn').forEach((btn) => {
+            btn.addEventListener('click', () => unfavoriteSingleVideo(btn.dataset.bvid));
         });
         pane.querySelectorAll('.bfa-rerun-btn').forEach((btn) => {
             btn.addEventListener('click', () => reanalyzeSingleVideo(btn.dataset.bvid));
@@ -2346,17 +1910,6 @@
                     <label class="bfa-label">Temperature</label>
                     <input type="number" step="0.1" min="0" max="2" class="bfa-input" id="bfa-set-temp" value="${state.config.temperature}" />
                 </div>
-            </div>
-
-            <div class="bfa-section">
-                <label class="bfa-label">结构化输出协议（OpenAI response_format）</label>
-                <select class="bfa-select" id="bfa-set-response-format">
-                    <option value="auto" ${state.config.responseFormatMode === 'auto' ? 'selected' : ''}>自动适配（优先 json_schema，不支持时自动降级）</option>
-                    <option value="json_schema" ${state.config.responseFormatMode === 'json_schema' ? 'selected' : ''}>json_schema（严格结构化，不支持时自动降级）</option>
-                    <option value="json_object" ${state.config.responseFormatMode === 'json_object' ? 'selected' : ''}>json_object（通用 JSON 模式）</option>
-                    <option value="none" ${state.config.responseFormatMode === 'none' ? 'selected' : ''}>仅 Prompt 约束（不传 response_format）</option>
-                </select>
-                <div class="bfa-hint">适配 OpenAI、DeepSeek、OpenRouter、硅基流动、Ollama 等不同接口对结构化输出的支持差异。</div>
             </div>
 
             <div class="bfa-section">
@@ -2408,13 +1961,11 @@
             state.config.apiKey = document.getElementById('bfa-set-apikey').value.trim();
             state.config.model = document.getElementById('bfa-set-model').value.trim();
             state.config.temperature = Number(document.getElementById('bfa-set-temp').value) || 0.3;
-            state.config.responseFormatMode = document.getElementById('bfa-set-response-format').value || 'auto';
             state.config.commentMode = Number(document.getElementById('bfa-set-cmode').value) || 3;
             state.config.requestDelayMs = Math.max(300, Number(document.getElementById('bfa-set-delay').value) || 1200);
             state.config.fetchFullSubReplies = document.getElementById('bfa-set-full-sub').checked;
             state.config.fetchFullDesc = document.getElementById('bfa-set-full-desc').checked;
             state.config.summaryPrompt = document.getElementById('bfa-set-summary-prompt').value.trim();
-            state.llmFormatSupport = {};
             saveConfig();
             addLog('设置已保存', 'success');
             alert('设置已保存！');
